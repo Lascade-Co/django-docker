@@ -41,6 +41,19 @@ COPY requirements.txt base-requirements.txt
 RUN pip install --upgrade pip
 RUN pip install --prefer-binary -r base-requirements.txt
 
+# Opt-in tracing. Off unless the application's own deploy sets ALL of:
+#   INFRA_AGENT_TRACING=true
+#   OTEL_SERVICE_NAME=<the exact canonical service name from infra; used verbatim>
+#   OTEL_EXPORTER_OTLP_ENDPOINT=<authenticated node-local OTLP/HTTP base URL of infra-agent>
+#   OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<receiver token> (from the deploy secrets)
+# With tracing on, DJANGO_SETTINGS_MODULE defaults to core.settings; set it if the project package isn't core.
+# Anything missing prints one fixed line and starts the plain command. Supported only with
+# gunicorn worker_class sync or gthread (any other class runs untraced) and the Celery gevent worker.
+# Container loopback is not the host: the deploy must provide a route to the node agent.
+# Each app must rebuild/redeploy on this image and opt in independently. Never in the PR installer.
+# Copied after the pip layer so script edits do not rebuild the dependencies.
+COPY scripts/otel_bootstrap.py scripts/request_start.py /usr/local/bin/
+
 EXPOSE $PORT
 ENTRYPOINT ["entrypoint"]
 CMD ["run"]

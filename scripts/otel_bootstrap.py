@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Run the application server under a constrained, opt-in OTLP setup.
+
+Every message printed here is a fixed line: no configured value (endpoint, token,
+service name, path) is ever logged.
+"""
+from importlib.metadata import entry_points
+import logging
+import os
+from pathlib import Path
+import re
+import runpy
+from shutil import which
+import sys
+import time
+from typing import Mapping
+from urllib.parse import urlsplit
+
+NOTICE_INCOMPLETE = 'infra-agent tracing requested but configuration incomplete; starting without tracing'
+NOTICE_WORKER = 'infra-agent tracing requested but gunicorn worker class is unsupported; starting without tracing'
+NOTICE_UNAVAILABLE = 'infra-agent tracing bootstrap unavailable; starting without tracing'
+_SUPPORTED_WORKERS = ('sync', 'gthread')
+
+
+def _usable_endpoint(value: str) -> bool:
+    if not value or any(c.isspace() or ord(c) < 32 for c in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        parts.port  # Validate the optional port.
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ('http', 'https') and bool(parts.hostname)
+        and parts.username is None and parts.password is None
+        and '?' not in value and '#' not in value
+    )
+
+
+def traced_argv(argv: list[str], env: Mapping[str, str]) -> list[str]:
+    if env.get('INFRA_AGENT_TRACING') != 'true':
+        return argv
+    complete = (
+        env.get('OTEL_SERVICE_NAME', '').strip()
+        and _usable_endpoint(env.get('OTEL_EXPORTER_OTLP_ENDPOINT', ''))
+        and re.search(r'(?i)(?:^|,)\s*authorization=\S', env.get('OTEL_EXPORTER_OTLP_HEADERS', ''))
+    )
+    if not complete:
+        return argv
+    return ['opentelemetry-instrument', sys.executable, __file__, '--instrumented', *argv]
+
+
+def launch_plan(argv, env):
+    """(command to exec, fixed notice or None)."""
+    if env.get('INFRA_AGENT_TRACING') != 'true':
+        return argv, None
+    wrapped = traced_argv(argv, env)
+    if wrapped is argv:
+        return argv, NOTICE_INCOMPLETE
+    return wrapped, None
+
+
+def _launch(argv):
+    plan, notice = launch_plan(argv, os.environ)
+    if notice:
+        print(notice, file=sys.stderr)
+    if plan is not argv:
+        try:
+            launcher = which(plan[0])
+            if launcher:
+                # Use the CLI for lifecycle setup, but do not auto-install
+                # exporters or instrumentors that could emit unredacted data.
+                env = {k: v for k, v in os.environ.items() if not k.startswith('OTEL_') or k in (
+                    'OTEL_SERVICE_NAME', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'OTEL_EXPORTER_OTLP_HEADERS',
+                )}
+                env['DJANGO_SETTINGS_MODULE'] = env.get('DJANGO_SETTINGS_MODULE') or 'core.settings'
+                env.update({
+                    'OTEL_TRACES_EXPORTER': 'none', 'OTEL_METRICS_EXPORTER': 'none', 'OTEL_LOGS_EXPORTER': 'none',
+                    # No instrumentor runs before _install, which replaces propagation entirely.
+                    'OTEL_PROPAGATORS': 'none',
+                    'OTEL_PYTHON_DISABLED_INSTRUMENTATIONS': ','.join(
+                        ep.name for ep in entry_points(group='opentelemetry_instrumentor')
+                    ),
+                })
+                if argv[0] == 'celery':
+                    # Patch before the SDK or application imports network primitives.
+                    env['OTEL_PYTHON_AUTO_INSTRUMENTATION_EXPERIMENTAL_GEVENT_PATCH'] = 'patch_all'
+                os.execve(launcher, plan, env)
+        except Exception:
+            pass  # Exception text can contain configured values.
+        print(NOTICE_UNAVAILABLE, file=sys.stderr)
+    os.execvp(argv[0], argv)
+
+
+def _install(command):
+    from importlib import import_module
+
+    from opentelemetry.context import Context
+    from opentelemetry.exporter.otlp.proto.http import Compression
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.instrumentation.celery import CeleryInstrumentor
+    from opentelemetry.instrumentation.django import DjangoInstrumentor
+    from opentelemetry.instrumentation.psycopg import PsycopgInstrumentor
+    from opentelemetry.instrumentation.redis import RedisInstrumentor
+    from opentelemetry.instrumentation.requests import RequestsInstrumentor
+    from opentelemetry.metrics import NoOpMeterProvider
+    from opentelemetry.propagate import set_global_textmap
+    from opentelemetry.propagators.textmap import TextMapPropagator, default_getter, default_setter
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON
+    from opentelemetry.trace import SpanContext, Status, set_span_in_context
+    from requests import Session
+
+    from request_start import EXCLUDED_URLS, SPAN_NAMES, redact_span_attributes, request_events
+
+    # SDK errors name the endpoint; export failures are dropped silently.
+    sdk_log = logging.getLogger('opentelemetry')
+    sdk_log.setLevel(logging.CRITICAL)
+    sdk_log.propagate = False
+    sdk_log.addHandler(logging.NullHandler())
+
+    class NoPropagation(TextMapPropagator):
+        """Ignore incoming trace context and add no outbound trace headers.
+
+        An empty CompositePropagator is not equivalent: its extract() returns None, which
+        the Django/WSGI instrumentation attaches as the current context, so the next
+        context lookup raises and every request fails with a 500.
+        """
+
+        def extract(self, carrier, context=None, getter=default_getter):
+            return context if context is not None else Context()
+
+        def inject(self, carrier, context=None, setter=default_setter):
+            return None
+
+        @property
+        def fields(self):
+            return set()
+
+    set_global_textmap(NoPropagation())
+
+    endpoint = os.environ['OTEL_EXPORTER_OTLP_ENDPOINT'].rstrip('/')
+    resource = Resource({'service.name': os.environ['OTEL_SERVICE_NAME']})
+    traces = TracerProvider(resource=resource, sampler=ALWAYS_ON)
+    logs = LoggerProvider(resource=resource)
+    providers = dict(tracer_provider=traces, meter_provider=NoOpMeterProvider())
+    master_pid = os.getpid()
+
+    def clean_context(context):
+        if context is not None:
+            return SpanContext(context.trace_id, context.span_id, context.is_remote, context.trace_flags)
+        return None
+
+    class RedactingProcessor(SpanProcessor):
+        def __init__(self, batch):
+            self.batch = batch
+
+        def on_end(self, span):
+            try:  # Runs inside span.end() in the application's thread.
+                scope = span.instrumentation_scope
+                safe = redact_span_attributes(scope.name if scope else None, dict(span.attributes or {}))
+                if safe is None:
+                    return
+                self.batch.on_end(ReadableSpan(
+                    name=SPAN_NAMES[scope.name], context=clean_context(span.context),
+                    parent=clean_context(span.parent), resource=resource, attributes=safe, kind=span.kind,
+                    status=Status(span.status.status_code), start_time=span.start_time,
+                    end_time=span.end_time, instrumentation_scope=scope,
+                ))
+            except Exception:
+                pass
+
+        def shutdown(self):
+            self.batch.shutdown()
+
+        def force_flush(self, timeout_millis=30000):
+            return self.batch.force_flush(timeout_millis)
+
+    class LocalSession(Session):
+        def __init__(self):
+            super().__init__()
+            self.trust_env = False  # No ambient proxy or .netrc credentials.
+
+        def post(self, url, **kwargs):
+            return super().post(url, allow_redirects=False, **kwargs)
+
+    def attach_exporters():
+        try:
+            batch = dict(max_queue_size=256, max_export_batch_size=64,
+                         schedule_delay_millis=100, export_timeout_millis=1000)
+            traces.add_span_processor(RedactingProcessor(BatchSpanProcessor(
+                OTLPSpanExporter(endpoint=f'{endpoint}/v1/traces', timeout=1, session=LocalSession(),
+                                 compression=Compression.NoCompression), **batch,
+            )))
+            if command == 'gunicorn':
+                logs.add_log_record_processor(BatchLogRecordProcessor(
+                    OTLPLogExporter(endpoint=f'{endpoint}/v1/logs', timeout=1, session=LocalSession(),
+                                    compression=Compression.NoCompression), **batch,
+                ))
+        except Exception:
+            print('infra-agent tracing exporters unavailable; continuing without telemetry', file=sys.stderr)
+
+    def attach_in_worker():
+        # Only direct children of the Gunicorn master are workers. A process the app forks
+        # inherits (and the SDK re-arms) the worker's exporters; a second one would duplicate.
+        if os.getppid() == master_pid:
+            attach_exporters()
+
+    # Gunicorn preloads the app in the master. Install hooks before preload;
+    # create network sessions and background processors only in its workers.
+    if command == 'gunicorn':
+        os.register_at_fork(after_in_child=attach_in_worker)
+    else:
+        attach_exporters()
+
+    RequestsInstrumentor().instrument(**providers)
+    RedisInstrumentor().instrument(**providers)
+    PsycopgInstrumentor().instrument(**providers, capture_parameters=False, enable_commenter=False)
+    if command == 'celery':
+        CeleryInstrumentor().instrument(**providers)
+    else:
+        # Do not let the instrumentor replace an unavailable settings module
+        # with empty settings. Gunicorn should report its normal startup error.
+        import_module(os.environ['DJANGO_SETTINGS_MODULE'])
+        logger = logs.get_logger('infra.request')
+
+        def emit(span, attrs):
+            try:
+                logger.emit(timestamp=time.time_ns(), context=set_span_in_context(span, Context()),
+                            body=attrs['infra.event'], attributes=attrs, event_name=attrs['infra.event'])
+            except Exception:
+                pass
+
+        start, finish = request_events(emit)
+        DjangoInstrumentor().instrument(**providers, request_hook=start, response_hook=finish,
+                                        excluded_urls=EXCLUDED_URLS, is_sql_commentor_enabled=False)
+
+
+def _run_instrumented(argv):
+    executable = which(argv[0])
+    if not executable:
+        raise SystemExit('application executable not found')
+    sys.path.insert(0, str(Path.cwd()))
+    sys.argv = [executable, *argv[1:]]
+    server = None
+    if argv[0] == 'gunicorn':
+        from gunicorn.app.wsgiapp import WSGIApplication
+
+        # Gunicorn resolves config, GUNICORN_CMD_ARGS and CLI overrides in its
+        # constructor. Run that same instance so Python config is executed once.
+        # The WSGI app itself hasn't been loaded (even with --preload).
+        server = WSGIApplication('%(prog)s [OPTIONS] [APP_MODULE]')
+        worker = server.cfg.settings['worker_class'].get()
+        if not isinstance(worker, str) or worker not in _SUPPORTED_WORKERS:
+            print(NOTICE_WORKER, file=sys.stderr)
+            return server.run()
+    try:
+        _install(argv[0])
+    except Exception:
+        print('infra-agent tracing instrumentation unavailable; continuing application startup', file=sys.stderr)
+    # Both servers keep PID 1 and receive signals directly.
+    if server is not None:
+        return server.run()
+    runpy.run_path(executable, run_name='__main__')
+
+
+if __name__ == '__main__':
+    if sys.argv[1] == '--instrumented':
+        _run_instrumented(sys.argv[2:])
+    else:
+        _launch(sys.argv[1:])

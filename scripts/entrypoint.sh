@@ -6,6 +6,14 @@ if [[ "${ENABLED:-true}" == "false" ]]; then
   exec tail -f /dev/null
 fi
 
+# Only Gunicorn and the Celery worker call this. The default path imports no OTel.
+run_service() {
+  if [[ "${INFRA_AGENT_TRACING:-false}" == "true" ]]; then
+    exec python "$(dirname "${BASH_SOURCE[0]}")/otel_bootstrap.py" "$@"
+  fi
+  exec "$@"
+}
+
 # If first arg is "run", choose dev/prod command automatically; otherwise exec args
 if [[ "${1:-run}" == "run" ]]; then
   if [[ "${COLLECTSTATIC}" == "true" ]]; then
@@ -30,13 +38,13 @@ if [[ "${1:-run}" == "run" ]]; then
       echo "Gunicorn config file not found at '${gunicorn_config_file}'" >&2
       exit 1
     fi
-    exec gunicorn "${WSGI_MODULE}" -b "0.0.0.0:${PORT}" --config "$gunicorn_config_file"
+    run_service gunicorn "${WSGI_MODULE}" -b "0.0.0.0:${PORT}" --config "$gunicorn_config_file"
   fi
 elif [[ "${1:-}" == "celery" ]]; then
   if [[ "$2" == "beat" ]]; then
     exec celery -A core beat -l info
   elif [[ "$2" == "worker" ]]; then
-    exec celery -A core worker --pool=gevent -c "${CELERY_CONCURRENCY:-20}" -l INFO
+    run_service celery -A core worker --pool=gevent -c "${CELERY_CONCURRENCY:-20}" -l INFO
   fi
 else
   exec "$@"
