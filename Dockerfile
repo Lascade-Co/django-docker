@@ -41,6 +41,17 @@ COPY requirements.txt base-requirements.txt
 RUN pip install --upgrade pip
 RUN pip install --prefer-binary -r base-requirements.txt
 
+# Tracing is on by default and needs no settings. It starts only when all of this holds; otherwise the plain command
+# runs, after one fixed line:
+#   - HOST is the service's name in infra, as every deploy already sets it
+#   - infra-agent accepts traces on the server this container runs on, found through the container's default gateway.
+#     It does once the service's traces are on in infra, so that is the switch; restart the app after changing it.
+#   - DJANGO_SETTINGS_MODULE is set, or manage.py names it
+#   - gunicorn worker_class is sync or gthread, or this is the Celery gevent worker
+# INFRA_AGENT_TRACING=false turns it off for one app. OTEL_EXPORTER_OTLP_ENDPOINT overrides the agent's address.
+# Copied after the pip layer so script edits do not rebuild the dependencies.
+COPY scripts/otel_bootstrap.py scripts/request_start.py /usr/local/bin/
+
 EXPOSE $PORT
 ENTRYPOINT ["entrypoint"]
 CMD ["run"]
