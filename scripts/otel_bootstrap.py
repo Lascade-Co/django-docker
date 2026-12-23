@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the application server under a constrained, opt-in OTLP setup.
 
-Every message printed here is a fixed line: no configured value (endpoint, token,
+Every message printed here is a fixed line: no configured value (endpoint,
 service name, path) is ever logged.
 """
 from importlib.metadata import entry_points
@@ -20,6 +20,7 @@ NOTICE_INCOMPLETE = 'infra-agent tracing requested but configuration incomplete;
 NOTICE_WORKER = 'infra-agent tracing requested but gunicorn worker class is unsupported; starting without tracing'
 NOTICE_UNAVAILABLE = 'infra-agent tracing bootstrap unavailable; starting without tracing'
 _SUPPORTED_WORKERS = ('sync', 'gthread')
+AGENT_PORT = 4318
 
 
 def _usable_endpoint(value: str) -> bool:
@@ -37,15 +38,31 @@ def _usable_endpoint(value: str) -> bool:
     )
 
 
+def host_endpoint(routes: str) -> str:
+    """infra-agent on the server this container runs on: the container's default gateway, from /proc/net/route."""
+    for line in routes.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) > 7 and fields[1] == '00000000' and fields[7] == '00000000' and re.fullmatch('[0-9A-F]{8}', fields[2]):
+            address = '.'.join(str(b) for b in reversed(bytes.fromhex(fields[2])))
+            if address != '0.0.0.0':
+                return f'http://{address}:{AGENT_PORT}'
+    return ''
+
+
+def endpoint(env: Mapping[str, str]) -> str:
+    """The configured agent address, or the one on this container's own server."""
+    if env.get('OTEL_EXPORTER_OTLP_ENDPOINT'):
+        return env['OTEL_EXPORTER_OTLP_ENDPOINT']
+    try:
+        return host_endpoint(Path('/proc/net/route').read_text())
+    except OSError:
+        return ''
+
+
 def traced_argv(argv: list[str], env: Mapping[str, str]) -> list[str]:
     if env.get('INFRA_AGENT_TRACING') != 'true':
         return argv
-    complete = (
-        env.get('OTEL_SERVICE_NAME', '').strip()
-        and _usable_endpoint(env.get('OTEL_EXPORTER_OTLP_ENDPOINT', ''))
-        and re.search(r'(?i)(?:^|,)\s*authorization=\S', env.get('OTEL_EXPORTER_OTLP_HEADERS', ''))
-    )
-    if not complete:
+    if not env.get('OTEL_SERVICE_NAME', '').strip() or not _usable_endpoint(endpoint(env)):
         return argv
     return ['opentelemetry-instrument', sys.executable, __file__, '--instrumented', *argv]
 
@@ -69,10 +86,9 @@ def _launch(argv):
             launcher = which(plan[0])
             if launcher:
                 # Use the CLI for lifecycle setup, but do not auto-install
-                # exporters or instrumentors that could emit unredacted data.
-                env = {k: v for k, v in os.environ.items() if not k.startswith('OTEL_') or k in (
-                    'OTEL_SERVICE_NAME', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'OTEL_EXPORTER_OTLP_HEADERS',
-                )}
+                # exporters or instrumentors: they would send everything they see.
+                env = {k: v for k, v in os.environ.items() if not k.startswith('OTEL_') or k == 'OTEL_SERVICE_NAME'}
+                env['OTEL_EXPORTER_OTLP_ENDPOINT'] = endpoint(os.environ)
                 env['DJANGO_SETTINGS_MODULE'] = env.get('DJANGO_SETTINGS_MODULE') or 'core.settings'
                 env.update({
                     'OTEL_TRACES_EXPORTER': 'none', 'OTEL_METRICS_EXPORTER': 'none', 'OTEL_LOGS_EXPORTER': 'none',
@@ -116,7 +132,7 @@ def _install(command):
     from opentelemetry.trace import SpanContext, Status, set_span_in_context
     from requests import Session
 
-    from request_start import EXCLUDED_URLS, SPAN_NAMES, redact_span_attributes, request_events
+    from request_start import EXCLUDED_URLS, describe_span, request_events
 
     # SDK errors name the endpoint; export failures are dropped silently.
     sdk_log = logging.getLogger('opentelemetry')
@@ -144,7 +160,7 @@ def _install(command):
 
     set_global_textmap(NoPropagation())
 
-    endpoint = os.environ['OTEL_EXPORTER_OTLP_ENDPOINT'].rstrip('/')
+    agent = os.environ['OTEL_EXPORTER_OTLP_ENDPOINT'].rstrip('/')
     resource = Resource({'service.name': os.environ['OTEL_SERVICE_NAME']})
     traces = TracerProvider(resource=resource, sampler=ALWAYS_ON)
     logs = LoggerProvider(resource=resource)
@@ -156,18 +172,20 @@ def _install(command):
             return SpanContext(context.trace_id, context.span_id, context.is_remote, context.trace_flags)
         return None
 
-    class RedactingProcessor(SpanProcessor):
+    class DescribingProcessor(SpanProcessor):
         def __init__(self, batch):
             self.batch = batch
 
         def on_end(self, span):
             try:  # Runs inside span.end() in the application's thread.
                 scope = span.instrumentation_scope
-                safe = redact_span_attributes(scope.name if scope else None, dict(span.attributes or {}))
-                if safe is None:
+                described = describe_span(scope.name if scope else '', dict(span.attributes or {}),
+                                          [(e.name, dict(e.attributes or {})) for e in span.events])
+                if described is None:
                     return
+                name, safe = described
                 self.batch.on_end(ReadableSpan(
-                    name=SPAN_NAMES[scope.name], context=clean_context(span.context),
+                    name=name, context=clean_context(span.context),
                     parent=clean_context(span.parent), resource=resource, attributes=safe, kind=span.kind,
                     status=Status(span.status.status_code), start_time=span.start_time,
                     end_time=span.end_time, instrumentation_scope=scope,
@@ -193,13 +211,13 @@ def _install(command):
         try:
             batch = dict(max_queue_size=256, max_export_batch_size=64,
                          schedule_delay_millis=100, export_timeout_millis=1000)
-            traces.add_span_processor(RedactingProcessor(BatchSpanProcessor(
-                OTLPSpanExporter(endpoint=f'{endpoint}/v1/traces', timeout=1, session=LocalSession(),
+            traces.add_span_processor(DescribingProcessor(BatchSpanProcessor(
+                OTLPSpanExporter(endpoint=f'{agent}/v1/traces', timeout=1, session=LocalSession(),
                                  compression=Compression.NoCompression), **batch,
             )))
             if command == 'gunicorn':
                 logs.add_log_record_processor(BatchLogRecordProcessor(
-                    OTLPLogExporter(endpoint=f'{endpoint}/v1/logs', timeout=1, session=LocalSession(),
+                    OTLPLogExporter(endpoint=f'{agent}/v1/logs', timeout=1, session=LocalSession(),
                                     compression=Compression.NoCompression), **batch,
                 ))
         except Exception:

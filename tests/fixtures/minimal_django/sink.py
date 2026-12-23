@@ -1,4 +1,4 @@
-"""Fake authenticated OTLP/HTTP receiver. Records decoded, synthetic telemetry in memory."""
+"""Fake OTLP/HTTP receiver. Records decoded, synthetic telemetry in memory."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -8,7 +8,6 @@ import time
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
-TOKEN = os.environ['SINK_TOKEN']
 MAX_BODY = 1024 * 1024
 HANG = os.environ.get('SINK_HANG') == '1'  # Accept telemetry connections but never answer.
 records, rejected, dep, lock = [], [], [], threading.Lock()
@@ -83,10 +82,6 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in decoders or length > MAX_BODY:
             return self.reply(400)
         body = self.rfile.read(length)
-        if self.headers.get('Authorization') != f'Bearer {TOKEN}':
-            with lock:
-                rejected.append('unauthorized')
-            return self.reply(401)
         if self.headers.get('Content-Encoding', 'identity') != 'identity':
             with lock:
                 rejected.append('compressed')

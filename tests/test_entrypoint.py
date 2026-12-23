@@ -63,7 +63,6 @@ class EntrypointTests(unittest.TestCase):
         env = {
             'INFRA_AGENT_TRACING': 'true', 'OTEL_SERVICE_NAME': 'fixture',
             'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318',
-            'OTEL_EXPORTER_OTLP_HEADERS': 'Authorization=Bearer%20synthetic-token',
         }
         for args, command in ((('run',), 'gunicorn'), (('celery', 'worker'), 'celery')):
             with self.subTest(args=args):
@@ -78,11 +77,10 @@ class EntrypointTests(unittest.TestCase):
         complete = {
             'INFRA_AGENT_TRACING': 'true', 'OTEL_SERVICE_NAME': 'fixture-synthetic',
             'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://collector-synthetic:4318',
-            'OTEL_EXPORTER_OTLP_HEADERS': 'Authorization=Bearer%20synthetic-token',
         }
-        for missing in ('OTEL_EXPORTER_OTLP_HEADERS', 'OTEL_SERVICE_NAME', 'OTEL_EXPORTER_OTLP_ENDPOINT'):
-            with self.subTest(missing=missing):
-                env = {k: v for k, v in complete.items() if k != missing}
+        for name, value in (('OTEL_SERVICE_NAME', ''), ('OTEL_EXPORTER_OTLP_ENDPOINT', 'not-an-address')):
+            with self.subTest(name=name):
+                env = complete | {name: value}
                 result = subprocess.run(
                     ['bash', str(ENTRYPOINT), 'run'], cwd=self.root, env=self.env | env,
                     check=True, capture_output=True, text=True, timeout=5,
@@ -94,8 +92,7 @@ class EntrypointTests(unittest.TestCase):
 
     def test_non_worker_commands_remain_uninstrumented(self):
         env = {'INFRA_AGENT_TRACING': 'true', 'OTEL_SERVICE_NAME': 'fixture',
-               'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318',
-               'OTEL_EXPORTER_OTLP_HEADERS': 'Authorization=Bearer%20synthetic-token'}
+               'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://127.0.0.1:4318'}
         self.assertEqual(self.run_entrypoint('celery', 'beat', **env), [
             ['celery', ['-A', 'core', 'beat', '-l', 'info'], None],
         ])

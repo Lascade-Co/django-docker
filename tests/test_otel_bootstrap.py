@@ -16,10 +16,8 @@ if not django.conf.settings.configured:
 from django.test import RequestFactory, override_settings
 from django.urls import path
 
-from otel_bootstrap import launch_plan, traced_argv
-from request_start import (
-    EXCLUDED_URLS, redact_span_attributes, request_attributes, request_events,
-)
+from otel_bootstrap import host_endpoint, launch_plan, traced_argv
+from request_start import EXCLUDED_URLS, describe_span, request_attributes, request_events, route_template
 
 
 urlpatterns = [path('items/<int:pk>/', lambda request, pk: None), path('', lambda request: None)]
@@ -27,7 +25,6 @@ urlpatterns = [path('items/<int:pk>/', lambda request, pk: None), path('', lambd
 COMPLETE = {
     'INFRA_AGENT_TRACING': 'true', 'OTEL_SERVICE_NAME': 'fixture',
     'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://agent:4318',
-    'OTEL_EXPORTER_OTLP_HEADERS': 'Authorization=Bearer%20synthetic-token',
 }
 INCOMPLETE_LINE = 'infra-agent tracing requested but configuration incomplete; starting without tracing'
 WORKER_LINE = 'infra-agent tracing requested but gunicorn worker class is unsupported; starting without tracing'
@@ -44,26 +41,30 @@ class BootstrapTests(unittest.TestCase):
 
     def test_no_implicit_export_destination(self):
         argv = ['gunicorn']
-        for endpoint in ('', 'not-an-endpoint', 'http://app:bogus', 'http://user:pass@agent:4318',
+        for endpoint in ('not-an-endpoint', 'http://app:bogus', 'http://user:pass@agent:4318',
                          'http://agent:4318?query=yes', 'http://agent:4318/#fragment'):
             with self.subTest(endpoint=endpoint):
                 self.assertEqual(traced_argv(argv, COMPLETE | {'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint}), argv)
 
-    def test_every_required_setting_is_needed(self):
-        for name, bad in (('OTEL_SERVICE_NAME', ''), ('OTEL_SERVICE_NAME', '  '),
-                          ('OTEL_EXPORTER_OTLP_HEADERS', ''), ('OTEL_EXPORTER_OTLP_HEADERS', 'X-Other=1')):
-            with self.subTest(name=name, value=bad):
-                self.assertEqual(traced_argv(['gunicorn'], COMPLETE | {name: bad}), ['gunicorn'])
-        for name in ('OTEL_SERVICE_NAME', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'OTEL_EXPORTER_OTLP_HEADERS'):
-            with self.subTest(missing=name):
-                env = {k: v for k, v in COMPLETE.items() if k != name}
-                self.assertEqual(traced_argv(['gunicorn'], env), ['gunicorn'])
+    def test_the_service_name_is_needed(self):
+        for env in ({}, {'OTEL_SERVICE_NAME': ''}, {'OTEL_SERVICE_NAME': '  '}):
+            with self.subTest(env=env):
+                base = {k: v for k, v in COMPLETE.items() if k != 'OTEL_SERVICE_NAME'}
+                self.assertEqual(traced_argv(['gunicorn'], base | env), ['gunicorn'])
+
+    def test_the_agent_is_found_on_the_containers_own_server(self):
+        head = 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n'
+        overlay = 'eth0\t0001000A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n'
+        default = 'eth1\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n'
+        self.assertEqual(host_endpoint(head + overlay + default), 'http://172.18.0.1:4318')
+        for routes in ('', head, head + overlay, head + default.replace('010012AC', '00000000'), head + 'x y\n'):
+            self.assertEqual(host_endpoint(routes), '')
 
     def test_incomplete_configuration_prints_one_value_free_line(self):
         env = COMPLETE | {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://user:pass-synthetic@collector-synthetic:4318'}
         argv, line = launch_plan(['gunicorn'], env)
         self.assertEqual((argv, line), (['gunicorn'], INCOMPLETE_LINE))
-        for value in ('pass-synthetic', 'collector-synthetic', 'synthetic-token', 'fixture'):
+        for value in ('pass-synthetic', 'collector-synthetic', 'fixture'):
             self.assertNotIn(value, line)
         self.assertEqual(launch_plan(['gunicorn'], {}), (['gunicorn'], None))
         self.assertEqual(launch_plan(['gunicorn'], {'INFRA_AGENT_TRACING': 'false'}), (['gunicorn'], None))
@@ -158,7 +159,7 @@ class RequestEvidenceTests(unittest.TestCase):
         for value in ('712409', 'synthetic-query', 'synthetic-header'):
             self.assertNotIn(value, encoded_start)
         self.assertEqual(start, {
-            'http.route': 'items/<int:pk>/',
+            'http.route': '/items/{pk}/',
             'http.request.method': 'GET',
             'infra.event': 'request.start',
             'infra.request_id': 'a' * 32,
@@ -250,31 +251,87 @@ class RequestEvidenceTests(unittest.TestCase):
             self.assertIsNone(pattern.search(url), url)
 
 
-class SpanRedactionTests(unittest.TestCase):
-    def test_django_span_keeps_only_allowlisted_attributes(self):
+class RouteTemplateTests(unittest.TestCase):
+    def test_path_and_regex_routes_read_the_same(self):
+        for route, expected in (
+            ('', '/'),
+            ('items/<int:pk>/', '/items/{pk}/'),
+            ('u/<slug>/posts/<uuid:post_id>', '/u/{slug}/posts/{post_id}'),
+            (r'^ships/(?P<pk>[^/.]+)/$', '/ships/{pk}/'),
+            (r'^ships/(?P<pk>[^/.]+)\.(?P<format>[a-z0-9]+)/?$', '/ships/{pk}.{format}/'),
+            (r'api/v1/^ships/(?P<pk>(?:\d+|[()x]))/near/\Z', '/api/v1/ships/{pk}/near/'),
+            (r'^old/(\d+)/?$', '/old/{arg}/'),
+            ('broken/(?P<pk', '/broken/{arg}'),
+        ):
+            with self.subTest(route=route):
+                self.assertEqual(route_template(route), expected)
+        self.assertLessEqual(len(route_template('x/' * 400)), 200)
+
+
+class SpanTests(unittest.TestCase):
+    def describe(self, scope, attrs, events=()):
+        return describe_span(f'opentelemetry.instrumentation.{scope}', attrs, events)
+
+    def test_request(self):
         attrs = {
-            'http.response.status_code': 200, 'http.method': 'GET', 'http.route': 'items/<int:pk>/synthetic-raw',
-            'infra.route_template': 'items/<int:pk>/', 'infra.request_id': 'a' * 32,
+            'http.response.status_code': 200, 'http.method': 'GET', 'http.route': 'raw',
+            'infra.route_template': '/items/{pk}/', 'infra.request_id': 'a' * 32,
             'http.url': 'http://host/items/712409/?user_id=synthetic', 'http.target': '/items/712409/',
             'url.query': 'user_id=synthetic', 'http.user_agent': 'synthetic-agent', 'net.peer.ip': '203.0.113.9',
-            'exception.message': 'synthetic', 'db.statement': 'SELECT synthetic',
         }
-        self.assertEqual(redact_span_attributes('opentelemetry.instrumentation.django', attrs), {
+        self.assertEqual(self.describe('django', attrs), ('GET /items/{pk}/', {
             'http.response.status_code': 200, 'http.request.method': 'GET',
-            'http.route': 'items/<int:pk>/', 'infra.request_id': 'a' * 32,
-        })
+            'http.route': '/items/{pk}/', 'infra.request_id': 'a' * 32,
+        }))
+        self.assertEqual(self.describe('django', {'http.method': 'BREW', 'infra.request_id': 'not-hex'}),
+                         ('HTTP unknown', {'http.route': 'unknown'}))
 
-    def test_other_scopes_keep_only_a_valid_status(self):
-        attrs = {'db.statement': 'SELECT synthetic', 'http.url': 'http://host/x?y=1', 'http.status_code': 503,
-                 'redis.args': 'synthetic', 'celery.task_name': 'synthetic.task'}
-        for scope in ('opentelemetry.instrumentation.requests', 'opentelemetry.instrumentation.psycopg',
-                      'opentelemetry.instrumentation.redis', 'opentelemetry.instrumentation.celery'):
-            with self.subTest(scope=scope):
-                self.assertEqual(redact_span_attributes(scope, attrs), {'http.response.status_code': 503})
-                self.assertEqual(redact_span_attributes(scope, attrs | {'http.status_code': 'x'}), {})
-        self.assertIsNone(redact_span_attributes('application.scope', attrs))
+    def test_query_is_readable_without_its_values(self):
+        for statement, name, text in (
+            ('SELECT "vessel"."id" FROM "vessel" WHERE "vessel"."mmsi" = %s LIMIT 21', 'SELECT vessel',
+             'SELECT "vessel"."id" FROM "vessel" WHERE "vessel"."mmsi" = %s LIMIT ?'),
+            ("select * from public.users u where email = 'jo''s@example.test' and age > 42", 'SELECT users',
+             'select * from public.users u where email = ? and age > ?'),
+            ('INSERT INTO "t1" ("a", "b", "c", "d", "e") VALUES (%s, %s, %s, %s, %s)', 'INSERT t1',
+             'INSERT INTO "t1" ("a", "b", "c", "d", "e") VALUES (%s, …)'),
+            ('UPDATE "t" SET "x2" = -1.5', 'UPDATE t', 'UPDATE "t" SET "x2" = ?'),
+            ('BEGIN', 'BEGIN', 'BEGIN'),
+        ):
+            with self.subTest(statement=statement):
+                self.assertEqual(self.describe('psycopg', {'db.statement': statement, 'db.statement.parameters': 'secret'}),
+                                 (name, {'db.system.name': 'postgresql', 'db.query.text': text}))
+        name, attrs = self.describe('psycopg', {'db.statement': 'SELECT ' + '"c", ' * 5000})
+        self.assertLessEqual(len(attrs['db.query.text']), 1000)
+        self.assertEqual(self.describe('psycopg', {}), ('query', {'db.system.name': 'postgresql'}))
 
-    def test_django_defaults_are_unknown_and_malformed_ids_dropped(self):
-        attrs = {'http.method': 'BREW', 'infra.request_id': 'not-hex-synthetic'}
-        self.assertEqual(redact_span_attributes('opentelemetry.instrumentation.django', attrs),
-                         {'http.route': 'unknown'})
+    def test_outgoing_call_names_the_site_and_path_only(self):
+        self.assertEqual(
+            self.describe('requests', {'http.method': 'GET', 'http.status_code': 503,
+                                       'http.url': f'https://user:pw@api.example.test:8443/v1/ships/{"k" * 41}/?api_key=synthetic#x'}),
+            ('GET api.example.test', {'http.response.status_code': 503, 'http.request.method': 'GET',
+                                      'server.address': 'api.example.test', 'url.path': '/v1/ships/{id}/'}))
+        self.assertEqual(self.describe('requests', {}), ('HTTP unknown', {}))
+
+    def test_redis_and_celery(self):
+        self.assertEqual(self.describe('redis', {'db.statement': 'SET ? ?\nEXPIRE ? ?'}),
+                         ('redis SET', {'db.system.name': 'redis', 'db.query.text': 'SET ? ? EXPIRE ? ?'}))
+        self.assertEqual(self.describe('celery', {'celery.task_name': 'ships.refresh', 'celery.action': 'run'}),
+                         ('celery ships.refresh', {'celery.task': 'ships.refresh'}))
+        self.assertEqual(self.describe('celery', {'celery.task_name': 'ships.refresh', 'celery.action': 'apply_async'})[0],
+                         'celery send ships.refresh')
+
+    def test_error_says_what_and_where(self):
+        stack = ('Traceback (most recent call last):\n'
+                 '  File "/usr/src/app/ships/views.py", line 42, in get\n    load()\n'
+                 '  File "/home/django/.local/lib/python3.12/site-packages/psycopg/cursor.py", line 97, in execute\n    raise ex\n'
+                 'psycopg.errors.QueryCanceled: canceling statement\n')
+        events = [('exception', {'exception.type': 'Older'}), ('exception', {'exception.type': 'psycopg.errors.QueryCanceled',
+                  'exception.message': 'canceling statement\ndue to timeout', 'exception.stacktrace': stack})]
+        _, attrs = self.describe('django', {'infra.route_template': '/'}, events)
+        self.assertEqual({k: v for k, v in attrs.items() if k != 'http.route'}, {
+            'exception.type': 'psycopg.errors.QueryCanceled', 'exception.message': 'canceling statement due to timeout',
+            'code.file.path': 'ships/views.py', 'code.line.number': 42, 'code.function.name': 'get'})
+
+    def test_other_scopes_are_dropped(self):
+        for scope in ('application.scope', '', 'opentelemetry.instrumentation.other'):
+            self.assertIsNone(describe_span(scope, {'db.statement': 'SELECT 1'}))

@@ -9,7 +9,6 @@ import atexit
 import json
 import os
 from pathlib import Path
-import secrets
 import signal
 import subprocess
 import sys
@@ -21,14 +20,13 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / 'tests' / 'fixtures' / 'minimal_django'
 RUN = f'infra-t11-{uuid.uuid4().hex[:10]}'
-TOKEN = secrets.token_hex(16)
 LABELS = ('off', 'web', 'celery', 'prop', 'kill', 'down', 'hang', 'fork', 'gevent')
 CLIENT = ['python', '/usr/src/app/client.py']
 SECURITY = ['--memory', '256m', '--cpus', '1', '--pids-limit', '256',
             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges']
 # Values that must never appear in exported names, scopes, or attribute keys and values.
-FORBIDDEN = ('712409', 'synthetic-query', 'synthetic-header', 'user_id', 'X-Test', '/items/', '/hold/',
-             'synthetic=caller', TOKEN, 'fetch_dependency')
+FORBIDDEN = ('712409', 'synthetic-query', 'synthetic-header', 'user_id', 'X-Test', 'synthetic=caller')
+REQUEST, TASK, CALL = 'GET /items/{pk}/', 'celery core.celery.fetch_dependency', 'GET <sink>'
 CALLER_TRACE_ID = '0af7651916cd43dd8448eb211c80319c'
 CALLER_SPAN_ID = 'b7ad6b7169203331'
 containers, images, networks = [], [], []
@@ -114,8 +112,7 @@ class Stack:
                *SECURITY, *env_args, f'{RUN}-app', *command, env=process_env)
 
     def start_sink(self, hang=False):
-        env = {'SINK_TOKEN': TOKEN} | ({'SINK_HANG': '1'} if hang else {})
-        self.start(self.sink, self.sink_alias, ['python', '/usr/src/app/sink.py'], env)
+        self.start(self.sink, self.sink_alias, ['python', '/usr/src/app/sink.py'], {'SINK_HANG': '1'} if hang else {})
         self.wait(lambda: self.dump())  # Not /dep: that endpoint records outbound-call headers.
 
     def start_app(self, *command, endpoint=None, tracing='true', **extra):
@@ -123,7 +120,6 @@ class Stack:
             'WAIT_FOR_DB': 'false', 'GUNICORN_CONFIG_FILE': '/usr/src/app/gunicorn_config.py',
             'DEP_URL': f'{self.sink_url}/dep', 'OTEL_SERVICE_NAME': 'fixture-app',
             'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint or self.sink_url,
-            'OTEL_EXPORTER_OTLP_HEADERS': f'Authorization=Bearer%20{TOKEN}',
             'OTEL_BSP_SCHEDULE_DELAY': '5000',  # Deploy-level OTel env must not override our batch limits.
         }
         if tracing:
@@ -162,17 +158,26 @@ class Stack:
 
     def logs(self):
         result = subprocess.run(['docker', 'logs', self.app], capture_output=True, text=True)
-        return (result.stdout + result.stderr).replace(TOKEN, '<token>')
+        return result.stdout + result.stderr
 
 
 def events(records):
     return [r['attrs'] for r in records if r['kind'] == 'log']
 
 
+def span_name(record):
+    """Outgoing calls are named after their site, which differs per stack."""
+    return CALL if record['attrs'].get('server.address', '').endswith('-sink') else record['name']
+
+
+def is_request(record):
+    return record['kind'] == 'span' and record['name'].startswith('GET /')
+
+
 def spans_by_trace(records):
     by_trace = {}
     for record in (r for r in records if r['kind'] == 'span'):
-        by_trace.setdefault(record['trace_id'], set()).add(record['name'])
+        by_trace.setdefault(record['trace_id'], set()).add(span_name(record))
     return by_trace
 
 
@@ -242,13 +247,13 @@ class ImageSmokeTests(unittest.TestCase):
         self.assertEqual(len(starts), want)
         self.assertEqual(set(starts), set(finishes))
         for record in list(starts.values()) + list(finishes.values()):
-            self.assertEqual(record['attrs']['http.route'], 'items/<int:pk>/')
+            self.assertEqual(record['attrs']['http.route'], '/items/{pk}/')
             self.assertEqual(record['attrs']['http.request.method'], 'GET')
         self.assertTrue(all(len(i) == 32 and i == i.lower() and int(i, 16) >= 0 for i in starts))
         self.assertEqual({f['attrs']['http.response.status_code'] for f in finishes.values()}, {200})
         # The join evidence depends on: one trace ID and request ID across both logs and the span.
         django_spans = {r['attrs']['infra.request_id']: r for r in records
-                        if r['kind'] == 'span' and r['name'] == 'django.request'}
+                        if is_request(r)}
         self.assertEqual(set(django_spans), set(starts))
         for request_id, span in django_spans.items():
             self.assertEqual(starts[request_id]['trace_id'], span['trace_id'])
@@ -257,7 +262,7 @@ class ImageSmokeTests(unittest.TestCase):
             self.assertLessEqual(starts[request_id]['time_unix_nano'], finishes[request_id]['time_unix_nano'])
             for log in (starts[request_id], finishes[request_id]):  # UTC epoch nanoseconds, not local time.
                 self.assertTrue(started - 60e9 <= log['time_unix_nano'] <= finished + 60e9)
-        self.assertGreaterEqual(sum({'django.request', 'requests.request'} <= names
+        self.assertGreaterEqual(sum({REQUEST, CALL} <= names
                                     for names in spans_by_trace(records).values()), want)
         # Probe routes are excluded and nothing request-derived leaks.
         self.assert_nothing_forbidden_exported(records)
@@ -269,8 +274,8 @@ class ImageSmokeTests(unittest.TestCase):
     def check_celery_gevent(self):
         stack = self.stack('celery')
         stack.start_app('celery', 'worker')
-        records = stack.wait_dump(lambda recs: any(r.get('name') == 'celery.task' for r in recs), seconds=40)['records']
-        self.assertTrue(any({'celery.task', 'requests.request'} <= names
+        records = stack.wait_dump(lambda recs: any(r.get('name') == TASK for r in recs), seconds=40)['records']
+        self.assertTrue(any({TASK, CALL} <= names
                             for names in spans_by_trace(records).values()), spans_by_trace(records))
         self.assertEqual(stack.dump()['rejected'], [])
         self.assert_nothing_forbidden_exported(records)
@@ -283,11 +288,11 @@ class ImageSmokeTests(unittest.TestCase):
         stack.client('propagation', stack.app_url)
         dump = stack.wait_dump(lambda recs: any(e['infra.event'] == 'request.finish' for e in events(recs)))
         records = dump['records']
-        self.assertTrue(any(r['kind'] == 'span' and r['name'] == 'django.request' for r in records))
+        self.assertTrue(any(is_request(r) for r in records))
         for record in records:  # A fresh trace per request, not the caller's.
             self.assertNotEqual(record['trace_id'], CALLER_TRACE_ID)
             self.assertNotEqual(record.get('parent'), CALLER_SPAN_ID)
-        self.assertEqual([r for r in records if r['kind'] == 'span' and r['name'] == 'django.request'
+        self.assertEqual([r for r in records if is_request(r)
                           and r['parent'] != ''], [])
         self.assertEqual(dump['dep'], [{'traceparent': False, 'tracestate': False}])
 
@@ -298,7 +303,7 @@ class ImageSmokeTests(unittest.TestCase):
         docker('exec', '-d', stack.sink, *CLIENT, 'hold', stack.app_url)
         dump = stack.wait_dump(lambda recs: any(e['infra.event'] == 'request.start' for e in events(recs)))
         starts = [e for e in events(dump['records']) if e['infra.event'] == 'request.start']
-        self.assertEqual([e['http.route'] for e in starts], ['hold/'])
+        self.assertEqual([e['http.route'] for e in starts], ['/hold/'])
         docker('kill', '--signal', 'KILL', stack.app)
         time.sleep(1)
         records = stack.dump()['records']
@@ -348,7 +353,7 @@ class ImageSmokeTests(unittest.TestCase):
         records = stack.dump()['records']
         span_ids = [r['span_id'] for r in records if r['kind'] == 'span']
         self.assertEqual(len(span_ids), len(set(span_ids)), 'a span was exported more than once')
-        self.assertEqual(sum(r['name'] == 'requests.request' for r in records if r['kind'] == 'span'), 1)
+        self.assertEqual(sum(span_name(r) == CALL for r in records if r['kind'] == 'span'), 1)
 
     def test_unsupported_worker_class_runs_the_plain_command(self):
         stack = self.stack('gevent')
