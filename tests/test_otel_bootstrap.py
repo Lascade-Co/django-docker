@@ -16,41 +16,71 @@ if not django.conf.settings.configured:
 from django.test import RequestFactory, override_settings
 from django.urls import path
 
-from otel_bootstrap import host_endpoint, launch_plan, traced_argv
+from otel_bootstrap import host_endpoint, launch_plan, reachable, service_name, settings_module
 from request_start import EXCLUDED_URLS, describe_span, request_attributes, request_events, route_template
 
 
 urlpatterns = [path('items/<int:pk>/', lambda request, pk: None), path('', lambda request: None)]
 
 COMPLETE = {
-    'INFRA_AGENT_TRACING': 'true', 'OTEL_SERVICE_NAME': 'fixture',
+    'HOST': 'shop.example.test', 'DJANGO_SETTINGS_MODULE': 'core.settings',
     'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://agent:4318',
 }
-INCOMPLETE_LINE = 'infra-agent tracing requested but configuration incomplete; starting without tracing'
-WORKER_LINE = 'infra-agent tracing requested but gunicorn worker class is unsupported; starting without tracing'
+INCOMPLETE_LINE = 'infra-agent tracing needs HOST and the Django settings module; starting without tracing'
+UNREACHABLE_LINE = 'infra-agent does not accept traces here; starting without tracing'
+WORKER_LINE = 'infra-agent tracing does not support this gunicorn worker class; starting without tracing'
+
+
+def plan(argv, env, listening=True):
+    return launch_plan(argv, env, probe=lambda url: listening)
 
 
 class BootstrapTests(unittest.TestCase):
-    def test_opt_in_argv(self):
+    def test_on_by_default_where_the_agent_listens(self):
         argv = ['gunicorn', 'core.wsgi:application', '--config', 'path with spaces']
-        self.assertEqual(traced_argv(argv,{}),argv)
-        self.assertEqual(traced_argv(argv, COMPLETE | {'INFRA_AGENT_TRACING': 'false'}), argv)
-        enabled = traced_argv(argv, COMPLETE)
-        self.assertEqual(enabled[0], 'opentelemetry-instrument')
-        self.assertEqual(enabled[-len(argv):], argv)
+        for env in (COMPLETE, COMPLETE | {'INFRA_AGENT_TRACING': 'true'}):
+            enabled, notice = plan(argv, env)
+            self.assertEqual((enabled[0], notice), ('opentelemetry-instrument', None))
+            self.assertEqual(enabled[-len(argv):], argv)
+        self.assertEqual(plan(argv, COMPLETE | {'INFRA_AGENT_TRACING': 'false'}), (argv, None))
+        self.assertEqual(plan(argv, COMPLETE, listening=False), (argv, UNREACHABLE_LINE))
 
-    def test_no_implicit_export_destination(self):
-        argv = ['gunicorn']
+    def test_unusable_agent_address(self):
         for endpoint in ('not-an-endpoint', 'http://app:bogus', 'http://user:pass@agent:4318',
                          'http://agent:4318?query=yes', 'http://agent:4318/#fragment'):
             with self.subTest(endpoint=endpoint):
-                self.assertEqual(traced_argv(argv, COMPLETE | {'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint}), argv)
+                self.assertEqual(plan(['gunicorn'], COMPLETE | {'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint}),
+                                 (['gunicorn'], UNREACHABLE_LINE))
 
-    def test_the_service_name_is_needed(self):
-        for env in ({}, {'OTEL_SERVICE_NAME': ''}, {'OTEL_SERVICE_NAME': '  '}):
-            with self.subTest(env=env):
-                base = {k: v for k, v in COMPLETE.items() if k != 'OTEL_SERVICE_NAME'}
-                self.assertEqual(traced_argv(['gunicorn'], base | env), ['gunicorn'])
+    def test_the_service_is_named_after_its_host(self):
+        self.assertEqual(service_name({'HOST': ' Shop.Example.test '}), 'shop.example.test')
+        for host in ('', 'localhost', '*', '127.0.0.1', 'a.test,b.test', 'http://a.test', 'a.test:8000', '-a.test'):
+            with self.subTest(host=host):
+                self.assertEqual(service_name({'HOST': host}), '')
+                self.assertEqual(plan(['gunicorn'], COMPLETE | {'HOST': host}), (['gunicorn'], INCOMPLETE_LINE))
+
+    def test_settings_come_from_the_application(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            before = os.getcwd()
+            os.chdir(tmp)
+            try:
+                env = {k: v for k, v in COMPLETE.items() if k != 'DJANGO_SETTINGS_MODULE'}
+                self.assertEqual(settings_module(env), '')
+                self.assertEqual(plan(['gunicorn'], env), (['gunicorn'], INCOMPLETE_LINE))
+                Path('manage.py').write_text('def main():\n    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "flight_api.settings")\n')
+                self.assertEqual(settings_module(env), 'flight_api.settings')
+                self.assertEqual(settings_module(env | {'DJANGO_SETTINGS_MODULE': 'x.y'}), 'x.y')
+                self.assertEqual(plan(['gunicorn'], env)[1], None)
+            finally:
+                os.chdir(before)
+
+    def test_reachable(self):
+        import socket
+        with socket.create_server(('127.0.0.1', 0)) as server:
+            url = f'http://127.0.0.1:{server.getsockname()[1]}'
+            self.assertTrue(reachable(url))
+        self.assertFalse(reachable(url))
 
     def test_the_agent_is_found_on_the_containers_own_server(self):
         head = 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n'
@@ -59,15 +89,6 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(host_endpoint(head + overlay + default), 'http://172.18.0.1:4318')
         for routes in ('', head, head + overlay, head + default.replace('010012AC', '00000000'), head + 'x y\n'):
             self.assertEqual(host_endpoint(routes), '')
-
-    def test_incomplete_configuration_prints_one_value_free_line(self):
-        env = COMPLETE | {'OTEL_EXPORTER_OTLP_ENDPOINT': 'http://user:pass-synthetic@collector-synthetic:4318'}
-        argv, line = launch_plan(['gunicorn'], env)
-        self.assertEqual((argv, line), (['gunicorn'], INCOMPLETE_LINE))
-        for value in ('pass-synthetic', 'collector-synthetic', 'fixture'):
-            self.assertNotIn(value, line)
-        self.assertEqual(launch_plan(['gunicorn'], {}), (['gunicorn'], None))
-        self.assertEqual(launch_plan(['gunicorn'], {'INFRA_AGENT_TRACING': 'false'}), (['gunicorn'], None))
 
     def test_worker_class_gate(self):
         import io
@@ -107,8 +128,8 @@ class BootstrapTests(unittest.TestCase):
                           patch.object(otel_bootstrap, '_install') as install,
                           patch.object(WSGIApplication, 'run', autospec=True) as serve,
                           redirect_stderr(stderr)):
-                        plan, notice = launch_plan(args, env)
-                        if plan is args:
+                        command_line, notice = plan(args, env)
+                        if command_line is args:
                             WSGIApplication().run()
                         else:
                             otel_bootstrap._run_instrumented(args)
@@ -127,12 +148,12 @@ class BootstrapTests(unittest.TestCase):
             marker = Path(tmp) / 'executed'
             config = Path(tmp) / 'gunicorn_conf.py'
             config.write_text(f'open({str(marker)!r}, "w").close()\nraise RuntimeError("synthetic config failure")\n')
-            launch_plan(['gunicorn', '--config', str(config)], COMPLETE)
+            plan(['gunicorn', '--config', str(config)], COMPLETE)
             self.assertFalse(marker.exists())
 
     def test_celery_worker_remains_independent(self):
         celery = ['celery', '-A', 'core', 'worker', '--pool=gevent']
-        self.assertEqual(launch_plan(celery, COMPLETE)[0][0], 'opentelemetry-instrument')
+        self.assertEqual(plan(celery, COMPLETE)[0][0], 'opentelemetry-instrument')
 
     def test_opentelemetry_pins_are_exact_and_complete(self):
         pins = {}

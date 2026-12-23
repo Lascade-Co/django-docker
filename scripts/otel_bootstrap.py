@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the application server under a constrained, opt-in OTLP setup.
+"""Run the application server under a constrained OTLP setup, when infra-agent on this server accepts traces.
 
 Every message printed here is a fixed line: no configured value (endpoint,
 service name, path) is ever logged.
@@ -11,13 +11,15 @@ from pathlib import Path
 import re
 import runpy
 from shutil import which
+import socket
 import sys
 import time
 from typing import Mapping
 from urllib.parse import urlsplit
 
-NOTICE_INCOMPLETE = 'infra-agent tracing requested but configuration incomplete; starting without tracing'
-NOTICE_WORKER = 'infra-agent tracing requested but gunicorn worker class is unsupported; starting without tracing'
+NOTICE_INCOMPLETE = 'infra-agent tracing needs HOST and the Django settings module; starting without tracing'
+NOTICE_UNREACHABLE = 'infra-agent does not accept traces here; starting without tracing'
+NOTICE_WORKER = 'infra-agent tracing does not support this gunicorn worker class; starting without tracing'
 NOTICE_UNAVAILABLE = 'infra-agent tracing bootstrap unavailable; starting without tracing'
 _SUPPORTED_WORKERS = ('sync', 'gthread')
 AGENT_PORT = 4318
@@ -59,22 +61,42 @@ def endpoint(env: Mapping[str, str]) -> str:
         return ''
 
 
-def traced_argv(argv: list[str], env: Mapping[str, str]) -> list[str]:
-    if env.get('INFRA_AGENT_TRACING') != 'true':
-        return argv
-    if not env.get('OTEL_SERVICE_NAME', '').strip() or not _usable_endpoint(endpoint(env)):
-        return argv
-    return ['opentelemetry-instrument', sys.executable, __file__, '--instrumented', *argv]
+def service_name(env: Mapping[str, str]) -> str:
+    """HOST is the service's public name in every deploy, and its name in infra. A name infra can't have gives none."""
+    host = env.get('HOST', '').strip().lower()
+    return host if re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*', host) else ''
 
 
-def launch_plan(argv, env):
+def settings_module(env: Mapping[str, str]) -> str:
+    """The settings the application itself would use. A wrong guess would keep it from starting, so none is made."""
+    if env.get('DJANGO_SETTINGS_MODULE'):
+        return env['DJANGO_SETTINGS_MODULE']
+    try:
+        found = re.search(r"""DJANGO_SETTINGS_MODULE['"]\s*,\s*['"]([\w.]+)['"]""", Path('manage.py').read_text())
+    except (OSError, UnicodeDecodeError):
+        found = None
+    return found[1] if found else ''
+
+
+def reachable(url: str) -> bool:
+    """Whether anything listens there. Development machines and servers with traces off have nothing."""
+    parts = urlsplit(url)
+    try:
+        socket.create_connection((parts.hostname, parts.port or (443 if parts.scheme == 'https' else 80)), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def launch_plan(argv, env, probe=reachable):
     """(command to exec, fixed notice or None)."""
-    if env.get('INFRA_AGENT_TRACING') != 'true':
+    if env.get('INFRA_AGENT_TRACING', 'true') != 'true':
         return argv, None
-    wrapped = traced_argv(argv, env)
-    if wrapped is argv:
+    if not service_name(env) or not settings_module(env):
         return argv, NOTICE_INCOMPLETE
-    return wrapped, None
+    if not _usable_endpoint(endpoint(env)) or not probe(endpoint(env)):
+        return argv, NOTICE_UNREACHABLE
+    return ['opentelemetry-instrument', sys.executable, __file__, '--instrumented', *argv], None
 
 
 def _launch(argv):
@@ -87,9 +109,10 @@ def _launch(argv):
             if launcher:
                 # Use the CLI for lifecycle setup, but do not auto-install
                 # exporters or instrumentors: they would send everything they see.
-                env = {k: v for k, v in os.environ.items() if not k.startswith('OTEL_') or k == 'OTEL_SERVICE_NAME'}
+                env = {k: v for k, v in os.environ.items() if not k.startswith('OTEL_')}
+                env['OTEL_SERVICE_NAME'] = service_name(os.environ)
                 env['OTEL_EXPORTER_OTLP_ENDPOINT'] = endpoint(os.environ)
-                env['DJANGO_SETTINGS_MODULE'] = env.get('DJANGO_SETTINGS_MODULE') or 'core.settings'
+                env['DJANGO_SETTINGS_MODULE'] = settings_module(os.environ)
                 env.update({
                     'OTEL_TRACES_EXPORTER': 'none', 'OTEL_METRICS_EXPORTER': 'none', 'OTEL_LOGS_EXPORTER': 'none',
                     # No instrumentor runs before _install, which replaces propagation entirely.
@@ -161,7 +184,9 @@ def _install(command):
     set_global_textmap(NoPropagation())
 
     agent = os.environ['OTEL_EXPORTER_OTLP_ENDPOINT'].rstrip('/')
-    resource = Resource({'service.name': os.environ['OTEL_SERVICE_NAME']})
+    # infra-agent knows the Docker stack: with the role it labels traces like the container's logs, e.g. shop/server.
+    resource = Resource({'service.name': os.environ['OTEL_SERVICE_NAME'],
+                         'infra.role': 'worker' if command == 'celery' else 'server'})
     traces = TracerProvider(resource=resource, sampler=ALWAYS_ON)
     logs = LoggerProvider(resource=resource)
     providers = dict(tracer_provider=traces, meter_provider=NoOpMeterProvider())

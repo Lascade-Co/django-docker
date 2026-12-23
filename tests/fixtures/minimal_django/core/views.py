@@ -6,8 +6,8 @@ from django.http import HttpResponse, JsonResponse
 
 
 def item(request, pk):
-    # An instrumented dependency inside the request trace.
-    requests.get(os.environ['DEP_URL'], timeout=2).raise_for_status()
+    if os.environ['DEP_URL']:  # An instrumented dependency inside the request trace.
+        requests.get(os.environ['DEP_URL'], timeout=2).raise_for_status()
     return JsonResponse({'pid': os.getpid()})
 
 

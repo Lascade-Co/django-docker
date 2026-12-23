@@ -41,15 +41,14 @@ COPY requirements.txt base-requirements.txt
 RUN pip install --upgrade pip
 RUN pip install --prefer-binary -r base-requirements.txt
 
-# Opt-in tracing. Off unless the application's own deploy sets both of:
-#   INFRA_AGENT_TRACING=true
-#   OTEL_SERVICE_NAME=<the exact canonical service name from infra; used verbatim>
-# Traces go to infra-agent on the server this container runs on, found through the container's default gateway.
-# OTEL_EXPORTER_OTLP_ENDPOINT overrides that address.
-# With tracing on, DJANGO_SETTINGS_MODULE defaults to core.settings; set it if the project package isn't core.
-# Anything missing prints one fixed line and starts the plain command. Supported only with
-# gunicorn worker_class sync or gthread (any other class runs untraced) and the Celery gevent worker.
-# Each app must rebuild/redeploy on this image and opt in independently. Never in the PR installer.
+# Tracing is on by default and needs no settings. It starts only when all of this holds; otherwise the plain command
+# runs, after one fixed line:
+#   - HOST is the service's name in infra, as every deploy already sets it
+#   - infra-agent accepts traces on the server this container runs on, found through the container's default gateway.
+#     It does once the service's traces are on in infra, so that is the switch; restart the app after changing it.
+#   - DJANGO_SETTINGS_MODULE is set, or manage.py names it
+#   - gunicorn worker_class is sync or gthread, or this is the Celery gevent worker
+# INFRA_AGENT_TRACING=false turns it off for one app. OTEL_EXPORTER_OTLP_ENDPOINT overrides the agent's address.
 # Copied after the pip layer so script edits do not rebuild the dependencies.
 COPY scripts/otel_bootstrap.py scripts/request_start.py /usr/local/bin/
 

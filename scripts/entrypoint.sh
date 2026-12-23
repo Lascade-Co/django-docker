@@ -6,9 +6,9 @@ if [[ "${ENABLED:-true}" == "false" ]]; then
   exec tail -f /dev/null
 fi
 
-# Only Gunicorn and the Celery worker call this. The default path imports no OTel.
+# Only Gunicorn and the Celery worker call this. INFRA_AGENT_TRACING=false skips tracing and imports no OTel.
 run_service() {
-  if [[ "${INFRA_AGENT_TRACING:-false}" == "true" ]]; then
+  if [[ "${INFRA_AGENT_TRACING:-true}" == "true" ]]; then
     exec python "$(dirname "${BASH_SOURCE[0]}")/otel_bootstrap.py" "$@"
   fi
   exec "$@"

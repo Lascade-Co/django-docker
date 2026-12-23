@@ -28,9 +28,10 @@ def decode_traces(body):
     for rs in request.resource_spans:
         service = attributes(rs.resource.attributes).get('service.name')
         resource_keys = sorted(attributes(rs.resource.attributes))
+        role = attributes(rs.resource.attributes).get('infra.role')
         for ss in rs.scope_spans:
             for span in ss.spans:
-                yield {'kind': 'span', 'service': service, 'resource_keys': resource_keys,
+                yield {'kind': 'span', 'service': service, 'resource_keys': resource_keys, 'role': role,
                        'scope': ss.scope.name, 'name': span.name,
                        'trace_id': span.trace_id.hex(), 'span_id': span.span_id.hex(),
                        'parent': span.parent_span_id.hex(), 'attrs': attributes(span.attributes)}

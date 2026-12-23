@@ -20,12 +20,13 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / 'tests' / 'fixtures' / 'minimal_django'
 RUN = f'infra-t11-{uuid.uuid4().hex[:10]}'
-LABELS = ('off', 'web', 'celery', 'prop', 'kill', 'down', 'hang', 'fork', 'gevent')
+LABELS = ('off', 'web', 'celery', 'prop', 'kill', 'down', 'gone', 'hang', 'fork', 'gevent')
 CLIENT = ['python', '/usr/src/app/client.py']
 SECURITY = ['--memory', '256m', '--cpus', '1', '--pids-limit', '256',
             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges']
 # Values that must never appear in exported names, scopes, or attribute keys and values.
 FORBIDDEN = ('712409', 'synthetic-query', 'synthetic-header', 'user_id', 'X-Test', 'synthetic=caller')
+SERVICE = 'fixture-app.example.test'
 REQUEST, TASK, CALL = 'GET /items/{pk}/', 'celery core.celery.fetch_dependency', 'GET <sink>'
 CALLER_TRACE_ID = '0af7651916cd43dd8448eb211c80319c'
 CALLER_SPAN_ID = 'b7ad6b7169203331'
@@ -115,10 +116,10 @@ class Stack:
         self.start(self.sink, self.sink_alias, ['python', '/usr/src/app/sink.py'], {'SINK_HANG': '1'} if hang else {})
         self.wait(lambda: self.dump())  # Not /dep: that endpoint records outbound-call headers.
 
-    def start_app(self, *command, endpoint=None, tracing='true', **extra):
+    def start_app(self, *command, endpoint=None, tracing='', **extra):
         env = {
             'WAIT_FOR_DB': 'false', 'GUNICORN_CONFIG_FILE': '/usr/src/app/gunicorn_config.py',
-            'DEP_URL': f'{self.sink_url}/dep', 'OTEL_SERVICE_NAME': 'fixture-app',
+            'DEP_URL': f'{self.sink_url}/dep', 'HOST': SERVICE, 'DJANGO_SETTINGS_MODULE': 'core.settings',
             'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint or self.sink_url,
             'OTEL_BSP_SCHEDULE_DELAY': '5000',  # Deploy-level OTel env must not override our batch limits.
         }
@@ -210,7 +211,7 @@ class ImageSmokeTests(unittest.TestCase):
 
     def test_disabled_runs_the_original_command_and_exports_nothing(self):
         stack = self.stack('off')
-        stack.start_app(tracing='')
+        stack.start_app(tracing='false')
         stack.wait_for_app()
         stack.client('items', stack.app_url, '3', '1')
         command = stack.exec(stack.app, 'sh', '-c', "tr '\\0' ' ' </proc/1/cmdline")
@@ -267,8 +268,9 @@ class ImageSmokeTests(unittest.TestCase):
         # Probe routes are excluded and nothing request-derived leaks.
         self.assert_nothing_forbidden_exported(records)
         self.assertNotIn('healthcheck', json.dumps(records))
-        self.assertEqual({r['service'] for r in records}, {'fixture-app'})
-        self.assertEqual({tuple(r['resource_keys']) for r in records}, {('service.name',)})
+        self.assertEqual({r['service'] for r in records}, {SERVICE})
+        self.assertEqual({r['role'] for r in records if r['kind'] == 'span'}, {'server'})
+        self.assertEqual({tuple(r['resource_keys']) for r in records}, {('infra.role', 'service.name')})
         stack.stop()
 
     def check_celery_gevent(self):
@@ -278,6 +280,7 @@ class ImageSmokeTests(unittest.TestCase):
         self.assertTrue(any({TASK, CALL} <= names
                             for names in spans_by_trace(records).values()), spans_by_trace(records))
         self.assertEqual(stack.dump()['rejected'], [])
+        self.assertEqual({r['role'] for r in records if r['kind'] == 'span'}, {'worker'})
         self.assert_nothing_forbidden_exported(records)
         stack.stop()
 
@@ -310,19 +313,28 @@ class ImageSmokeTests(unittest.TestCase):
         self.assertEqual([e['infra.event'] for e in events(records)], ['request.start'])
         self.assertEqual([r for r in records if r['kind'] == 'span'], [])
 
-    def test_requests_and_startup_succeed_with_sink_unavailable(self):
+    def test_without_an_agent_the_plain_command_runs(self):
         stack = self.stack('down')
-        started = time.monotonic()
         stack.start_app(endpoint='http://sink-unavailable.invalid:4318')
         stack.wait_for_app()
-        self.assertLess(time.monotonic() - started, 30)
-        results = json.loads(stack.client('items', stack.app_url, '12', '4'))
+        self.assertEqual(len(json.loads(stack.client('items', stack.app_url, '3', '1'))), 3)
+        self.assertNotIn('opentelemetry-instrument', stack.exec(stack.app, 'sh', '-c', "tr '\\0' ' ' </proc/1/cmdline"))
+        self.assertEqual(stack.logs().count('infra-agent does not accept traces here; starting without tracing'), 1)
+        self.assertEqual(stack.dump()['records'], [])
+        self.assert_logs_are_quiet(stack, 'sink-unavailable')
+
+    def test_requests_succeed_when_the_agent_goes_away(self):
+        stack = self.stack('gone')
+        stack.start_app(DEP_URL='')
+        stack.wait_for_app()
+        stack.client('items', stack.app_url, '3', '1')
+        stack.wait_dump(lambda recs: any(is_request(r) for r in recs))
+        docker('kill', stack.sink)
+        results = json.loads(stack.exec(stack.app, *CLIENT, 'items', 'http://127.0.0.1:8000', '12', '4'))
         self.assertEqual(len(results), 12)
         self.assertLess(max(r['seconds'] for r in results), 5)
         time.sleep(2)  # Let the failing exporters run for a few batches.
-        dump = stack.dump()
-        self.assertEqual((dump['records'], dump['rejected']), ([], []))
-        self.assert_logs_are_quiet(stack, 'sink-unavailable')
+        self.assert_logs_are_quiet(stack, 'gone-sink')
 
     def test_requests_and_shutdown_stay_bounded_with_a_hanging_sink(self):
         stack = self.stack('hang', hang=True)
@@ -363,7 +375,7 @@ class ImageSmokeTests(unittest.TestCase):
         time.sleep(1)
         dump = stack.dump()
         self.assertEqual((dump['records'], dump['rejected']), ([], []))
-        notice = 'infra-agent tracing requested but gunicorn worker class is unsupported; starting without tracing'
+        notice = 'infra-agent tracing does not support this gunicorn worker class; starting without tracing'
         self.assertEqual(stack.logs().count(notice), 1)
         self.assertNotIn('opentelemetry-instrument', stack.exec(stack.app, 'sh', '-c', "tr '\\0' ' ' </proc/1/cmdline"))
 
