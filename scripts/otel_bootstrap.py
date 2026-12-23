@@ -132,8 +132,6 @@ def _launch(argv):
 
 
 def _install(command):
-    from importlib import import_module
-
     from opentelemetry.context import Context
     from opentelemetry.exporter.otlp.proto.http import Compression
     from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
@@ -267,9 +265,11 @@ def _install(command):
     if command == 'celery':
         CeleryInstrumentor().instrument(**providers)
     else:
-        # Do not let the instrumentor replace an unavailable settings module
-        # with empty settings. Gunicorn should report its normal startup error.
-        import_module(os.environ['DJANGO_SETTINGS_MODULE'])
+        # Load the settings before the instrumentor, which replaces an unavailable module with empty settings: Gunicorn
+        # should report its normal startup error. Load them through Django, never by importing the module: when something
+        # reads the settings while they load, Django replaces the partial object only if it started the loading.
+        from django.conf import settings
+        settings.INSTALLED_APPS
         logger = logs.get_logger('infra.request')
 
         def emit(span, attrs):
