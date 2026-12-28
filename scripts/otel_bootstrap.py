@@ -136,9 +136,7 @@ def _install(command):
     from opentelemetry.exporter.otlp.proto.http import Compression
     from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-    from opentelemetry.instrumentation.celery import CeleryInstrumentor
     from opentelemetry.instrumentation.django import DjangoInstrumentor
-    from opentelemetry.instrumentation.psycopg import PsycopgInstrumentor
     from opentelemetry.instrumentation.redis import RedisInstrumentor
     from opentelemetry.instrumentation.requests import RequestsInstrumentor
     from opentelemetry.metrics import NoOpMeterProvider
@@ -152,6 +150,14 @@ def _install(command):
     from opentelemetry.sdk.trace.sampling import ALWAYS_ON
     from opentelemetry.trace import SpanContext, Status, set_span_in_context
     from requests import Session
+
+    # These two import the library they trace. ads has an image of its own without Celery and psycopg 3.
+    if command == 'celery':
+        from opentelemetry.instrumentation.celery import CeleryInstrumentor
+    try:
+        from opentelemetry.instrumentation.psycopg import PsycopgInstrumentor
+    except ImportError:
+        PsycopgInstrumentor = None
 
     from request_start import EXCLUDED_URLS, describe_span, request_events
 
@@ -261,7 +267,8 @@ def _install(command):
 
     RequestsInstrumentor().instrument(**providers)
     RedisInstrumentor().instrument(**providers)
-    PsycopgInstrumentor().instrument(**providers, capture_parameters=False, enable_commenter=False)
+    if PsycopgInstrumentor:
+        PsycopgInstrumentor().instrument(**providers, capture_parameters=False, enable_commenter=False)
     if command == 'celery':
         CeleryInstrumentor().instrument(**providers)
     else:

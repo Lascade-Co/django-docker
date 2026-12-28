@@ -20,7 +20,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / 'tests' / 'fixtures' / 'minimal_django'
 RUN = f'infra-t11-{uuid.uuid4().hex[:10]}'
-LABELS = ('off', 'web', 'celery', 'prop', 'kill', 'down', 'gone', 'hang', 'fork', 'gevent')
+LABELS = ('off', 'web', 'celery', 'prop', 'kill', 'down', 'gone', 'hang', 'fork', 'lean', 'gevent')
 CLIENT = ['python', '/usr/src/app/client.py']
 SECURITY = ['--memory', '256m', '--cpus', '1', '--pids-limit', '256',
             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges']
@@ -366,6 +366,19 @@ class ImageSmokeTests(unittest.TestCase):
         span_ids = [r['span_id'] for r in records if r['kind'] == 'span']
         self.assertEqual(len(span_ids), len(set(span_ids)), 'a span was exported more than once')
         self.assertEqual(sum(span_name(r) == CALL for r in records if r['kind'] == 'span'), 1)
+
+    def test_an_image_without_celery_and_psycopg_is_traced(self):
+        """Images that only copy the scripts, like that of ads, have neither library."""
+        stack = self.stack('lean')
+        # The image has both, so make importing them fail. Not by sitecustomize: opentelemetry-instrument has its own.
+        stack.start_app('bash', '-c', 'site=$(python -m site --user-site) && mkdir -p "$site" && '
+                        'echo "$0" > "$site/lean.pth" && exec entrypoint run',
+                        "import sys; sys.modules.update({'psycopg': None, 'opentelemetry.instrumentation.celery': None})")
+        stack.wait_for_app()
+        stack.client('items', stack.app_url, '3', '1')
+        dump = stack.wait_dump(lambda records: sum(map(is_request, records)) >= 3)
+        self.assertEqual(sum(map(is_request, dump['records'])), 3)
+        self.assertNotIn('instrumentation unavailable', stack.logs())
 
     def test_unsupported_worker_class_runs_the_plain_command(self):
         stack = self.stack('gevent')
